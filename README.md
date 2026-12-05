@@ -1,53 +1,48 @@
 # Undervisited Radar — breakout forecaster
 
-`main.py` (Python 3.13, standard library only) reads one snapshot JSON from
-`$MAKEFUN_INPUT_DIR/<id>.in` (default `/input`) and writes
-`{"ranked": [...]}` to `$MAKEFUN_OUTPUT_DIR/<id>.out` (default `/output`):
-at most 10 eligible game ids (total visits < 25,000), likeliest breakout
-first. A breakout means visits + next-30-days visits >= 100,000.
+A Python 3.13 (standard library only) entry for the make.fun bounty
+"Undervisited Radar: Rank the Next Roblox Breakout". For each snapshot
+it ranks games under 25,000 visits by their chance of passing 100,000
+visits within 30 days and writes at most ten picks, likeliest first.
 
-## Approach
+## How it works
 
-The model was fitted on the 12 public practice snapshots (which ship with
-breakout labels and 30-day outcomes) and validated leave-one-case-out.
+- **Per-game score.** A logistic regression over features computed from
+  each game's 14 daily counts and snapshot fields: a spike-robust
+  recent level (median of the last three active days), winsorised
+  log-growth slopes (full window, last 7 days, and the active window
+  from first nonzero day), half-vs-half growth, recent acceleration,
+  day-to-day consistency, post-peak fade and spike ratio, favorites
+  share and session length (plus their interactions with growth),
+  age and new-launch flags, 30-day projection margins against the
+  100,000 line (flat, decaying-growth, and persistent-growth), the
+  required daily average relative to the current level, and each
+  game's percentile rank within the snapshot for the key signals.
+  Weights were fitted offline on the twelve public practice snapshots
+  and are embedded in `main.py`.
+- **Week kind.** The simulation's week kind shows in platform drift:
+  the median half-over-half log change of established games
+  (25,000+ visits). Strongly negative drift means a none-week, so the
+  entry answers with an empty list (unless one game is overwhelmingly
+  likely). Otherwise it picks 3 games in quiet weeks, 5 in normal
+  weeks, and 10 in viral weeks, dropping picks below a small
+  probability threshold.
 
-Per game, from its 14 daily visit counts and summary fields:
+## Running
 
-- **Level**: median of nonzero days in the last 3 / 7 days (robust to a
-  one-day spike and to zero-padding before release).
-- **Growth**: least-squares slope of log daily visits, with spike days
-  winsorized at 3x the median nonzero day; the slope is shrunk toward 0 for
-  short histories, plus a 7-day slope, half-vs-half level ratio, day-to-day
-  consistency, and a post-peak fade measure (spikes that fade and fading
-  launches score poorly).
-- **Staying power**: favorites share and average session length, alone and
-  interacted with growth.
-- **Projection margins**: 30-day visit projections (flat level, growth with
-  staying-power-dependent decay, and fully persistent growth) added to
-  current visits, logged against the 100,000 breakout line — i.e. how far
-  the game is projected to land from breaking out.
-- Age, total visits, number of nonzero days, new-launch / day-1 / old-game
-  flags (in practice data, games older than ~60 days never broke out).
+The grader runs `python3 -P -s main.py` once per case. The program
+reads every `<id>.in` in `$MAKEFUN_INPUT_DIR` (default `/input`) and
+writes `<id>.out` in `$MAKEFUN_OUTPUT_DIR` (default `/output`),
+creating the output directory if needed. Malformed or empty inputs
+produce `{"ranked": []}`. Output is deterministic: ties break by game
+id, and no randomness is used.
 
-A logistic regression over these features (weights embedded in `main.py`)
-gives each eligible game a breakout probability.
+## Validation
 
-**Week kind and pick count.** Platform drift — the median log change in
-daily visits among established games (>= 25,000 visits) — separates the
-simulated week kinds cleanly in practice data (viral ~ +0.16..+0.23,
-normal ~ 0.00..+0.03, quiet ~ -0.02..-0.08, nothing-breaks-out ~
--0.15..-0.17). The entry returns an empty list when drift < -0.115 (with a
-guard: a single game above 0.40 probability overrides to quiet picks),
-otherwise picks 3 (quiet), 5 (normal) or 10 (viral) games, keeping only
-probabilities above 0.02. Pick counts follow the scoring rule: extra picks
-beyond the number of breakouts dilute the score, so quiet weeks get short
-lists.
-
-Leave-one-case-out on the 12 practice snapshots: 10/12 score >= 0.4 and
-11/12 score >= 0.2 (mean 0.69); all three nothing-breaks-out weeks return
-empty. Known misses are the simulation's unpredictable cases (games flat
-at the snapshot that only start rising afterwards, and noisy 3-day-old
-launches).
-
-Deterministic (ties broken by id), no network, ~0.06 s per snapshot.
-Malformed or empty input yields `{"ranked": []}` with exit code 0.
+Scores were computed with a local re-implementation of the kit
+checker's scoring formula (the checker source was read but not
+executed). On the twelve practice snapshots the shipped model scores
+a mean of 0.703 in-sample (10/12 at the 0.4 bar, plus the sponsor
+example at exactly 1.0), and 0.667 leave-one-case-out (11/12 at the
+0.4 bar). Each case runs in well under 200 ms locally, and two full
+runs are byte-identical.

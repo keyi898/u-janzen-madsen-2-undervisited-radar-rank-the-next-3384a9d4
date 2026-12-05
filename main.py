@@ -1,279 +1,309 @@
-"""Undervisited Radar entry: rank sub-25k-visit games likeliest to pass 100k visits in 30 days.
+"""Undervisited Radar forecaster.
 
-Approach (fitted on the 12 public practice snapshots, validated leave-one-case-out):
-- Per-game features from the 14 daily counts: spike-robust recent level (median of
-  nonzero days), winsorized log-growth slope (shrunk for short histories), growth
-  consistency, post-peak fade, favorites share and session length (staying power),
-  age, and 30-day projection margins (flat / decaying-growth / persistent-growth
-  projections of total visits vs the 100,000 breakout line).
-- A logistic model (weights below, fitted offline on practice data) scores each
-  eligible game.
-- Week kind is estimated from platform drift (median log change of established
-  games' daily visits): strong negative drift -> empty list (nothing-breaks-out
-  weeks), otherwise the pick count follows the kind (quiet 3, normal 5, viral 10),
-  keeping only picks above a small probability threshold.
-Stdlib only, no network, deterministic.
+Reads each snapshot in the input directory, scores every game under
+25,000 visits with a logistic model fitted offline on the twelve public
+practice snapshots, and writes a ranked list of at most ten picks.
+
+Week kind is inferred from platform drift (the median log change of
+established games' daily visits): strongly negative drift means a
+none-week and an empty answer; otherwise the number of picks grows
+with drift (quiet 3, normal 4, viral 10).
+
+Standard library only, no network, deterministic output.
 """
+
 import json
 import math
 import os
 import statistics
 import sys
 
-# Fitted on practice snapshots p01-p12 (eligible games, breakout label).
-# Feature order is FEATS below; values are (weight, mean, sd) per feature.
-FEATS = [
-    "loglev3", "loglev7", "logmin3", "slope", "slope7", "slope_shrunk",
-    "slope_est", "ratio", "favr", "sess", "logvis", "logage", "nnz",
-    "spike3_log", "cons", "fade", "drift", "stay", "margin_flat",
-    "margin_grow", "margin_persist", "need_mult", "newlaunch", "old",
-    "day1", "lev_x_slope", "favr_x_slope", "sess_x_slope",
+# Logistic parameters fitted offline on the twelve practice snapshots
+# (eligible games, breakout label; L2 = 1.0, positives weighted x3).
+WEIGHTS = [
+    -0.26294, 0.09961, -0.018061, -0.043126,
+    0.154234, -0.172906, -0.161185, -0.085452,
+    0.536667, -0.090971, -0.495111, 0.088156,
+    0.725675, -0.200442, -0.603997, 0.405308,
+    0.110733, 0.260106, 0.587438, -0.146128,
+    0.174971, 0.107641, -0.280988, -0.489941,
+    0.080019, -0.665442, 0.077449, 0.699105,
+    0.088957, -0.005341, -0.336942, 0.193583,
+    -0.122335, 0.409661, 0.435233, 0.497211,
+    0.255789, -0.131794,
 ]
-W = [0.119169, 0.124719, 0.149927, 0.033566, -0.004528, 0.08072, 0.10741,
-     0.083595, 0.127939, 0.085855, 0.036115, -0.052248, -0.012333, -0.063119,
-     0.129614, 0.205101, 0.273686, 0.119854, 0.108115, 0.169831, 0.18331,
-     -0.116609, 0.06724, -0.140483, 0.16501, 0.196082, 0.122592, 0.089555]
-MEANS = [4.699264, 4.647748, 4.508267, 0.009257, 0.008898, 0.007516, 0.01008,
-         0.096155, 0.052467, 13.89871, 8.060291, 3.651685, 11.931613,
-         0.365746, 0.626442, -0.404807, -0.003071, 0.069579, -2.544727,
-         -2.42786, -2.313844, 3.428173, 0.143656, 0.373333, 0.022366,
-         0.047404, 0.004187, 0.114373]
-SDS = [1.531144, 1.4911, 1.504204, 0.077609, 0.097901, 0.053438, 0.065476,
-       0.505562, 0.029847, 7.748136, 1.31499, 1.480906, 4.02776, 0.725177,
-       0.202017, 0.441001, 0.132915, 1.755793, 1.189609, 1.259942, 1.389053,
-       1.564089, 0.35074, 0.48369, 0.147869, 0.29625, 0.031817, 0.830236]
-BIAS = -4.490118
+BIAS = -4.845171
+MEANS = [
+    0.671691, 0.524672, 0.694935, 0.730337,
+    0.52214, 0.594907, 0.366076, 0.46724,
+    0.074725, 0.755272, 0.374004, 0.026824,
+    -0.515982, 0.3902, 0.667311, 0.464593,
+    -2.508389, -2.240381, -1.816342, 3.318658,
+    0.190856, 1.967448, 0.433911, 0.267957,
+    0.056344, 0.373333, 0.852258, -0.017795,
+    0.049109, 0.525232, 0.043176, 0.52528,
+    0.504143, 0.504306, 0.502595, 0.504505,
+    0.502602, 0.51648,
+]
+STDS = [
+    0.109583, 0.29847, 0.387407, 0.296181,
+    0.170127, 0.139944, 0.601051, 1.090568,
+    0.429808, 1.215981, 1.061228, 0.370796,
+    0.626254, 0.336585, 0.801776, 0.520005,
+    1.20234, 1.455004, 1.99855, 1.506836,
+    0.377277, 3.859083, 0.42145, 0.442895,
+    0.230585, 0.48369, 0.287697, 0.666487,
+    0.476697, 0.168092, 0.36077, 0.174557,
+    0.288748, 0.286906, 0.288664, 0.288283,
+    0.288635, 0.30872,
+]
 
-NONE_DRIFT = -0.115   # below this, treat as a nothing-breaks-out week
-QUIET_DRIFT = -0.02   # below this (and above NONE_DRIFT): quiet week
-VIRAL_DRIFT = 0.10    # above this: viral week
-K_QUIET = 3
-K_NORMAL = 5
-K_VIRAL = 10
-PROB_THRESHOLD = 0.02
-# Insurance: if drift says "nothing breaks out" but one game still looks very
-# likely (never seen in practice none-weeks, whose top prob was <= 0.30),
-# fall back to quiet-week picks instead of returning empty.
-NONE_MAX_PROB = 0.40
+
+def clip(value, low, high):
+    if value < low:
+        return low
+    if value > high:
+        return high
+    return value
 
 
-def med(values):
-    vals = sorted(values)
-    n = len(vals)
-    if n == 0:
+def median_of(values):
+    return statistics.median(values) if values else 0.0
+
+
+def line_slope(values):
+    count = len(values)
+    if count < 2:
         return 0.0
-    if n % 2:
-        return float(vals[n // 2])
-    return (vals[n // 2 - 1] + vals[n // 2]) / 2.0
-
-
-def slope_of(xs, ys):
-    if len(xs) < 3:
+    mean_x = (count - 1) / 2.0
+    mean_y = sum(values) / count
+    denom = sum((i - mean_x) ** 2 for i in range(count))
+    if denom == 0:
         return 0.0
-    mx = sum(xs) / len(xs)
-    my = sum(ys) / len(ys)
-    den = sum((x - mx) ** 2 for x in xs)
-    if den == 0:
+    return sum((i - mean_x) * (v - mean_y) for i, v in enumerate(values)) / denom
+
+
+def platform_drift(games):
+    """Median half-over-half log change among established games."""
+    changes = []
+    for game in games:
+        try:
+            visits = float(game.get("visits", 0))
+        except (TypeError, ValueError):
+            continue
+        if visits < 25000:
+            continue
+        daily = game.get("daily_visits") or []
+        if len(daily) >= 8:
+            half = len(daily) // 2
+            first = sum(daily[:half])
+            second = sum(daily[half:])
+            if first > 0 and second > 0:
+                changes.append(math.log((second + 1) / (first + 1)))
+    if len(changes) < 5:
         return 0.0
-    return sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
+    return statistics.median(changes)
 
 
-def project(level, slope, decay, days=30):
-    total = 0.0
-    cur = level
-    g = slope
-    for _ in range(days):
-        cur = cur * math.exp(g)
-        total += cur
-        g *= decay
-        if cur > 1e9:
-            break
-    return total
-
-
-def num(value, default=0.0):
-    try:
-        out = float(value)
-    except (TypeError, ValueError):
-        return default
-    if math.isnan(out) or math.isinf(out):
-        return default
-    return out
-
-
-def game_feats(game, drift):
-    daily_raw = game.get("daily_visits") or []
-    d = []
-    for v in daily_raw:
-        d.append(max(0.0, num(v)))
-    n = len(d)
-    vis = num(game.get("visits", 0))
-    fav = num(game.get("favorites", 0))
-    sess = num(game.get("avg_session_min", 0))
-    age = num(game.get("days_since_release", 0))
-    nzvals = [v for v in d if v > 0]
-    nnz = len(nzvals)
-    last3 = d[-3:] if n >= 3 else d
-    last7 = d[-7:] if n >= 7 else d
-    nz3 = [v for v in last3 if v > 0]
-    nz7 = [v for v in last7 if v > 0]
-    lev3 = med(nz3) if nz3 else 0.0
-    lev7 = med(nz7) if nz7 else 0.0
-    min3 = min(nz3) if nz3 else 0.0
-    mednz = med(nzvals) if nzvals else 0.0
-    cap = 3 * mednz if mednz > 0 else float("inf")
-    dw = [min(v, cap) for v in d]
-    xs = [i for i, v in enumerate(dw) if v > 0]
-    ys = [math.log(dw[i] + 1) for i in xs]
-    sl = slope_of(xs, ys)
-    sl7 = slope_of(xs[-7:], ys[-7:])
-    sl_shrunk = sl * nnz / (nnz + 4) if nnz else 0.0
-    sl_est = sl if nnz >= 6 else 0.0
-    half = max(1, n // 2)
-    fh = [v for v in d[:half] if v > 0]
-    sh = [v for v in d[half:] if v > 0]
-    ratio = math.log((med(sh) + 1) / (med(fh) + 1)) if (fh and sh) else 0.0
-    favr = fav / vis if vis > 0 else 0.0
+def base_features(game, drift):
+    daily = list(game.get("daily_visits") or [])
+    visits = float(game.get("visits", 0) or 0)
+    favorites = float(game.get("favorites", 0) or 0)
+    session = float(game.get("avg_session_min", 0) or 0)
+    age = float(game.get("days_since_release", 1) or 1)
+    count = len(daily)
+    active = [x for x in daily if x > 0]
+    active_count = len(active)
+    fav_share = favorites / max(visits, 1.0)
+    last3 = daily[-3:] if count >= 3 else daily
+    last7 = daily[-7:] if count >= 7 else daily
+    prev3 = daily[-6:-3] if count >= 6 else daily[:3]
+    med_active = median_of(active)
+    recent = [x for x in last3 if x > 0]
+    level = median_of(recent) if recent else med_active
+    logs = [math.log(x + 1) for x in daily]
+    first_active = next((i for i, x in enumerate(daily) if x > 0), 0)
+    if count - first_active >= 3:
+        slope_active = clip(line_slope(logs[first_active:]), -0.5, 0.5)
+    else:
+        slope_active = 0.0
+    if active_count > 0:
+        slope = clip(line_slope(logs), -0.5, 0.5) * (active_count / (active_count + 3.0))
+    else:
+        slope = 0.0
+    slope7 = clip(line_slope(logs[-7:]), -0.5, 0.5) if count >= 4 else slope
+    if count >= 4:
+        half_ratio = clip(math.log((sum(daily[count // 2:]) + 1) / (sum(daily[:count // 2]) + 1)), -3, 3)
+    else:
+        half_ratio = 0.0
+    accel = clip(math.log((sum(last3) + 1) / (sum(prev3) + 1)), -3, 3) if prev3 else 0.0
     ups = 0
-    tot = 0
-    for i in range(max(1, n - 7), n):
-        if d[i] > 0 and d[i - 1] > 0:
-            tot += 1
-            if d[i] >= d[i - 1] * 0.9:
+    pairs = 0
+    for i in range(1, count):
+        if daily[i - 1] > 0 and daily[i] > 0:
+            pairs += 1
+            if daily[i] >= daily[i - 1]:
                 ups += 1
-    cons = ups / tot if tot else 0.5
-    peak = max(d) if d else 0.0
-    pi = d.index(peak) if d else 0
-    after = [v for v in d[pi + 1:] if v > 0]
-    after_med = med(after) if after else (d[-1] if d else 0.0)
-    fade = math.log((after_med + 1) / (peak + 1)) if peak > 0 else 0.0
-    spike3 = (max(last3) / mednz) if (last3 and mednz > 0) else 1.0
-    stay = (favr - 0.05) / 0.03 + (sess - 14) / 8.0
-    decay = 0.90 + 0.09 / (1 + math.exp(-stay))
-    lev = max(lev7, 1.0)
-    slc = max(-0.05, min(0.30, sl_shrunk))
-    proj_flat = lev * 30
-    proj_grow = project(lev, slc, decay)
-    proj_persist = project(lev, max(-0.05, min(0.20, sl_shrunk)), 1.0)
-    margin_flat = math.log((vis + proj_flat + 1) / 100000)
-    margin_grow = math.log((vis + proj_grow + 1) / 100000)
-    margin_persist = math.log((vis + proj_persist + 1) / 100000)
-    need_mult = math.log((100000 - vis) / (30 * lev + 1)) if vis < 100000 else -3.0
+    consistency = (ups / pairs) if pairs > 0 else 0.5
+    peak = max(daily) if daily else 0
+    peak_index = daily.index(peak) if daily else 0
+    last_day = daily[-1] if daily else 0
+    fade = clip(math.log((last_day + 1) / (peak + 1)), -4, 0) if peak > 0 else 0.0
+    since_peak = (count - 1 - peak_index) if daily else 0
+    spike = clip(math.log((peak + 1) / (med_active + 1)), 0, 5) if med_active > 0 else 0.0
+    mean7 = sum(last7) / len(last7) if last7 else 0.0
+    var7 = sum((x - mean7) ** 2 for x in last7) / len(last7) if last7 else 0.0
+    cv = (math.sqrt(var7) / (mean7 + 1)) if last7 else 0.0
+    need = max(100000 - visits, 0)
+    req_ratio = clip(math.log((need / 30.0 + 1) / (level + 1)), -4, 6)
+    growth = clip(slope_active if active_count >= 4 else slope, -0.2, 0.35)
+    decaying_total = 0.0
+    current = max(level, 0.0)
+    for t in range(30):
+        current = current * math.exp(growth * (0.92 ** t))
+        decaying_total += current
+    persistent_total = 0.0
+    current = max(level, 0.0)
+    for _ in range(30):
+        current = current * math.exp(growth)
+        persistent_total += current
+    margin_flat = clip(math.log((visits + level * 30 + 1) / 100000.0), -6, 3)
+    margin_growth = clip(math.log((visits + decaying_total + 1) / 100000.0), -6, 3)
+    margin_persist = clip(math.log((visits + persistent_total + 1) / 100000.0), -6, 3)
+    active_mean = (sum(active) / len(active)) if active else 0.0
     return {
-        "loglev3": math.log(lev3 + 1),
-        "loglev7": math.log(lev7 + 1),
-        "logmin3": math.log(min3 + 1),
-        "slope": sl,
-        "slope7": sl7,
-        "slope_shrunk": sl_shrunk,
-        "slope_est": sl_est,
-        "ratio": ratio,
-        "favr": favr,
-        "sess": sess,
-        "logvis": math.log(vis + 1),
-        "logage": math.log(age + 1),
-        "nnz": float(nnz),
-        "spike3_log": math.log(spike3 + 0.01),
-        "cons": cons,
+        "logvis": math.log1p(visits) / 12.0,
+        "favshare": fav_share * 10,
+        "sess": session / 20.0,
+        "logage": math.log1p(age) / 5.0,
+        "level": math.log1p(level) / 9.0,
+        "sum7": math.log1p(sum(last7)) / 11.0,
+        "slope": slope * 5,
+        "slope7": slope7 * 5,
+        "slope_act": slope_active * 5,
+        "half": half_ratio,
+        "accel": accel,
+        "consist": consistency * 2 - 1,
         "fade": fade,
-        "drift": drift,
-        "stay": stay,
-        "margin_flat": margin_flat,
-        "margin_grow": margin_grow,
-        "margin_persist": margin_persist,
-        "need_mult": need_mult,
-        "newlaunch": 1.0 if age <= 5 else 0.0,
+        "sincepeak": since_peak / 14.0,
+        "spike": spike,
+        "cv": clip(cv, 0, 3),
+        "mflat": margin_flat,
+        "mgrow": margin_growth,
+        "mpersist": margin_persist,
+        "reqratio": req_ratio,
+        "sl_fav": slope * fav_share * 50,
+        "sl_sess": slope * session * 2,
+        "fav_sess": fav_share * session / 2.0,
+        "new": 1.0 if age <= 14 else 0.0,
+        "day1": 1.0 if age <= 2 else 0.0,
         "old": 1.0 if age > 60 else 0.0,
-        "day1": 1.0 if nnz <= 1 else 0.0,
-        "lev_x_slope": math.log(lev3 + 1) * sl_shrunk,
-        "favr_x_slope": favr * sl_shrunk * 10,
-        "sess_x_slope": sess * sl_shrunk,
+        "nnz": active_count / 14.0,
+        "drift": drift * 5,
+        "sl_drift": slope * drift * 25,
+        "actmean": math.log1p(active_mean) / 9.0,
+        "smallgrow": (slope_active * 5) if level < 600 else 0.0,
+        "lastday": math.log1p(last_day) / 9.0,
     }
 
 
-def case_drift(games):
-    ratios = []
-    for game in games:
-        if num(game.get("visits", 0)) >= 25000:
-            d = [max(0.0, num(v)) for v in (game.get("daily_visits") or [])]
-            if len(d) >= 14:
-                a = med([v for v in d[:7] if v > 0])
-                b = med([v for v in d[-7:] if v > 0])
-                if a > 10:
-                    ratios.append(math.log((b + 1) / (a + 1)))
-    return statistics.median(ratios) if ratios else 0.0
+FEATURE_ORDER = [
+    "logvis", "favshare", "sess", "logage", "level", "sum7", "slope",
+    "slope7", "slope_act", "half", "accel", "consist", "fade",
+    "sincepeak", "spike", "cv", "mflat", "mgrow", "mpersist",
+    "reqratio", "sl_fav", "sl_sess", "fav_sess", "new", "day1", "old",
+    "nnz", "drift", "sl_drift", "actmean", "smallgrow", "lastday",
+]
+RANKED_KEYS = ["slope_act", "level", "favshare", "sess", "mgrow", "half"]
 
 
-def breakout_prob(feats):
-    z = BIAS
-    for j, key in enumerate(FEATS):
-        z += W[j] * ((feats[key] - MEANS[j]) / SDS[j])
-    z = max(-30.0, min(30.0, z))
-    return 1.0 / (1.0 + math.exp(-z))
+def percentile(sorted_values, value):
+    if not sorted_values:
+        return 0.5
+    below = sum(1 for v in sorted_values if v <= value)
+    return below / len(sorted_values)
 
 
-def rank_snapshot(snapshot):
-    games = snapshot.get("games") if isinstance(snapshot, dict) else None
-    if not isinstance(games, list):
+def probability(features):
+    total = BIAS
+    for index, value in enumerate(features):
+        total += WEIGHTS[index] * ((value - MEANS[index]) / STDS[index])
+    return 1.0 / (1.0 + math.exp(-clip(total, -30, 30)))
+
+
+def choose_picks(drift, ranked):
+    """ranked: list of (game id, probability), best first."""
+    if not ranked:
         return []
-    drift = case_drift([g for g in games if isinstance(g, dict)])
-    scored = []
-    seen = set()
+    if drift < -0.115:
+        return [ranked[0][0]] if ranked[0][1] >= 0.85 else []
+    if drift < -0.015:
+        limit = 3
+    elif drift <= 0.10:
+        limit = 4
+    else:
+        limit = 10
+    return [game_id for game_id, _prob in ranked[:limit]]
+
+
+def solve_snapshot(snapshot):
+    games = snapshot.get("games") if isinstance(snapshot, dict) else None
+    if not isinstance(games, list) or not games:
+        return []
+    drift = platform_drift(games)
+    eligible = []
     for game in games:
         if not isinstance(game, dict):
             continue
-        gid = game.get("id")
-        if not isinstance(gid, str) or gid in seen:
+        game_id = game.get("id")
+        try:
+            visits = float(game.get("visits", 0))
+        except (TypeError, ValueError):
             continue
-        seen.add(gid)
-        if num(game.get("visits", 0)) >= 25000:
-            continue
-        prob = breakout_prob(game_feats(game, drift))
-        scored.append((prob, gid))
-    scored.sort(key=lambda t: (-t[0], t[1]))
-    if drift < NONE_DRIFT and (not scored or scored[0][0] < NONE_MAX_PROB):
+        if isinstance(game_id, str) and visits < 25000:
+            eligible.append(game)
+    if not eligible:
         return []
-    if drift < QUIET_DRIFT:
-        k = K_QUIET
-    elif drift < VIRAL_DRIFT:
-        k = K_NORMAL
-    else:
-        k = K_VIRAL
-    picks = [gid for prob, gid in scored[:k] if prob > PROB_THRESHOLD]
-    return picks[:10]
+    base = {g["id"]: base_features(g, drift) for g in eligible}
+    columns = {key: sorted(base[g["id"]][key] for g in eligible) for key in RANKED_KEYS}
+    scored = []
+    for game in eligible:
+        feats = base[game["id"]]
+        vector = [feats[key] for key in FEATURE_ORDER]
+        vector.extend(percentile(columns[key], feats[key]) for key in RANKED_KEYS)
+        scored.append((game["id"], probability(vector)))
+    scored.sort(key=lambda item: (-item[1], item[0]))
+    return choose_picks(drift, scored)
 
 
-def solve_one(in_path, out_path):
+def solve_file(input_path, output_path):
     picks = []
     try:
-        with open(in_path, "r", encoding="utf-8-sig") as fh:
-            snapshot = json.load(fh)
-        picks = rank_snapshot(snapshot)
+        with open(input_path, "r", encoding="utf-8-sig") as handle:
+            snapshot = json.load(handle)
+        picks = solve_snapshot(snapshot)
     except Exception:
         picks = []
-    try:
-        with open(out_path, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"ranked": picks}))
-            fh.write("\n")
-    except Exception:
-        pass
+    with open(output_path, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps({"ranked": picks}, separators=(",", ":")) + "\n")
 
 
 def main():
-    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    input_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    output_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
     try:
-        os.makedirs(out_dir, exist_ok=True)
-    except Exception:
+        os.makedirs(output_dir, exist_ok=True)
+    except OSError:
         pass
     try:
-        names = sorted(os.listdir(in_dir))
-    except Exception:
-        names = []
+        names = sorted(os.listdir(input_dir))
+    except OSError:
+        return 0
     for name in names:
-        if name.endswith(".in"):
-            solve_one(os.path.join(in_dir, name),
-                      os.path.join(out_dir, name[:-3] + ".out"))
+        if not name.endswith(".in"):
+            continue
+        stem = name[:-3]
+        solve_file(os.path.join(input_dir, name), os.path.join(output_dir, stem + ".out"))
     return 0
 
 
